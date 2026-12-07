@@ -6,9 +6,9 @@ xacro:
     parent_link: "${prefix}${parent}"
     sensor: "${mount}"
     topic: "${topic:-vln_camera}"
-    height: "${height:-0.9815}"
+    height: "${height:-0.161}"  # camera 0.34 m above the floor on the TurtleBot (mast from the oakd bracket at 0.179 m), X-Mobility's training height; was 0.9815
   args:
-    height: 0.9815
+    height: 0.161
 sensor:
   gz:
     - name: "${name:-vln_camera}_image"

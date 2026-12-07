@@ -51,6 +51,12 @@
     <turnGravityOff>false</turnGravityOff>
   </joint>
 
+  <!-- the Create 3 body slides on walls like its bumper (no friction set upstream outside ignition) -->
+  <gazebo reference="base_link">
+    <mu1>0.1</mu1>
+    <mu2>0.1</mu2>
+  </gazebo>
+
   <link name="shell_link">
     <visual>
       <origin xyz="0 0 0" rpy="${pi/2} 0 ${pi/2}"/>
@@ -73,6 +79,9 @@
 
   <gazebo reference="shell_link">
     <material>Gazebo/Black</material>
+    <!-- smooth plastic, like the Create 3 bumper (0.1): the default friction pinned the robot against walls in Isaac -->
+    <mu1>0.1</mu1>
+    <mu2>0.1</mu2>
     <turnGravityOff>false</turnGravityOff>
   </gazebo>
 
