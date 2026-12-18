@@ -25,6 +25,8 @@ def generate_launch_description() -> LaunchDescription:
     mobile_caps = LaunchArgument('mobile_caps', description='Path of the effective mobile cap file the nav2 parameters derive from.')
     sensors_json = LaunchArgument('sensors_json', description='JSON list of the robot sensor specs used to derive the costmap observation sources.')
     kind = LaunchArgument('kind', description='Nav2 global planner kind.')
+    env_namespace = LaunchArgument('env_namespace', default_value='', description='ROS namespace of the env the robot belongs to (fills ${env_namespace} in params).')
+    params_overlay = LaunchArgument('params_overlay', default_value='', description='Nav2 params overlay, a path or an overlay name (empty = none).')
 
     nav2_launch = PathJoinSubstitution(
         [
@@ -52,6 +54,8 @@ def generate_launch_description() -> LaunchDescription:
             'arena_env_node': arena_env_node.substitution,
             'mobile_caps': mobile_caps.substitution,
             'sensors_json': sensors_json.substitution,
+            'params_overlay': params_overlay.substitution,
+            'env_namespace': env_namespace.substitution,
         }.items(),
     )
 
