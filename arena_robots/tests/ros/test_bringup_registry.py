@@ -2,19 +2,18 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock
+from collections.abc import Callable
+from pathlib import Path
 
 import pytest
 from arena_rclpy_mixins.registry import ClassRegistry
 
 
-def _make_mock_robot(caps_available: frozenset[str], name: str = "test_robot") -> object:
-    mock_caps = MagicMock()
-    mock_caps.available = caps_available
-    mock_robot = MagicMock()
-    mock_robot.name = name
-    mock_robot.effective_caps.return_value = mock_caps
-    return mock_robot
+@pytest.fixture
+def robot(temp_robot_dir: Callable[..., Path]) -> object:
+    from arena_robots.Robot import RobotView
+
+    return RobotView(temp_robot_dir(model_params={"base_frame": "base_link"}, mobile_cap={"odom_frame": "odom"}, name="test_robot", urdf=True))
 
 
 class TestBringupsRegistry:
@@ -79,18 +78,25 @@ class TestBringupsRegistry:
 
 
 class TestAcceptsTaskKinds:
-    def test_nav2_bringup_accepts_goto_pose(self):
+    def test_nav2_bringup_accepts_goto_pose(self, robot):
         from arena_robots.bringup.mobile.nav2 import Nav2Bringup
         from arena_robots.task_kinds import TaskKind
 
-        robot = _make_mock_robot(frozenset({"mobile"}))
         b = Nav2Bringup(robot=robot, namespace="/robot1")
         assert TaskKind.GOTO_POSE in b.accepts_task_kinds
 
-    def test_none_bringup_accepts_goto_pose(self):
+    def test_none_bringup_accepts_goto_pose(self, robot):
         from arena_robots.bringup.mobile.none import NoneBringup
         from arena_robots.task_kinds import TaskKind
 
-        robot = _make_mock_robot(frozenset({"mobile"}))
         b = NoneBringup(robot=robot, namespace="/robot1")
         assert TaskKind.GOTO_POSE in b.accepts_task_kinds
+
+
+def test_the_ego_noise_publisher_is_left_out_without_acoustics() -> None:
+    from arena_robots.bringup import BRINGUPS
+    from arena_robots.Robot import RobotIdentifier
+
+    bringup = BRINGUPS["mobile"].get("scripted")(robot=RobotIdentifier("jackal").resolve_sync(), namespace="/arena/env_0/arena_env_node/jackal")
+    assert [helper.name for helper in bringup.telemetry_helpers()] == ["power_publisher", "acoustics_publisher"]
+    assert [helper.name for helper in bringup.telemetry_helpers(acoustics=False)] == ["power_publisher"]

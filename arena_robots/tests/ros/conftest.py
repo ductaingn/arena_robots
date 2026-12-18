@@ -8,9 +8,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
 
 import pytest
 import yaml
@@ -108,14 +106,10 @@ class GotoRig:
         from rclpy.executors import SingleThreadedExecutor
         from rclpy.node import Node
 
+        from arena_robots.bringup.mobile.nav2 import Nav2Bringup
+
         self.namespace = namespace
-        self.bringup = SimpleNamespace(
-            native_action_name=f"{namespace}/navigate_to_pose",
-            goal_topic=f"{namespace}/goal_pose",
-            namespace=lambda *parts: "/".join((namespace, *parts)),
-            frame="env_0/",
-            caps=SimpleNamespace(body=SimpleNamespace(base_frame="base_link")),
-        )
+        self.bringup = self._bringup(Nav2Bringup)
         self.node = TimeNode("task_server", namespace=namespace)
         self.peer = Node("task_peer", namespace=namespace)
         self.registrations: list[list[Any]] = []
@@ -126,12 +120,20 @@ class GotoRig:
         self._client: Any = None
         self._nav2: list[Nav2Server] = []
         self._behaviors: list[BehaviorServer] = []
+        self._status_pub: Any = None
+        self._cmd_pub: Any = None
+        self._clock_pub: Any = None
         self.peer.create_service(LockstepRegister, "/arena/sim_lifecycle/lockstep/register", self._on_register)
         self._executor = SingleThreadedExecutor()
         self._executor.add_node(self.node)
         self._executor.add_node(self.peer)
         self._thread = threading.Thread(target=self._executor.spin, daemon=True)
         self._thread.start()
+
+    def _bringup(self, bringup_cls: type) -> Any:
+        from arena_robots.Robot import RobotIdentifier
+
+        return bringup_cls(RobotIdentifier("jackal").resolve_sync(), self.namespace, frame="env_0/")
 
     def _on_register(self, request: Any, response: Any) -> Any:
         self.registrations.append(list(request.registration.channels))
@@ -142,6 +144,48 @@ class GotoRig:
         server = Nav2Server(self.peer, self.bringup.native_action_name, **script)
         self._nav2.append(server)
         return server
+
+    def follow_path(self, *, executing: bool) -> None:
+        """Publish the controller's FollowPath goal status as executing or succeeded."""
+        from action_msgs.msg import GoalStatus, GoalStatusArray
+        from rclpy.qos import qos_profile_action_status_default
+
+        if self._status_pub is None:
+            self._status_pub = self.peer.create_publisher(GoalStatusArray, f"{self.namespace}/follow_path/_action/status", qos_profile_action_status_default)
+            until(lambda: self._status_pub.get_subscription_count() == 1, "follow_path status subscription")
+        self._status_pub.publish(GoalStatusArray(status_list=[GoalStatus(status=GoalStatus.STATUS_EXECUTING if executing else GoalStatus.STATUS_SUCCEEDED)]))
+
+    def controller_output(self, stamp: float | None = None) -> None:
+        """Publish one controller command on cmd_vel_nav, stamped `stamp` or the handler node's sim time."""
+        from arena_rclpy_mixins.Time import Time
+        from geometry_msgs.msg import TwistStamped
+
+        if self._cmd_pub is None:
+            self._cmd_pub = self.peer.create_publisher(TwistStamped, f"{self.namespace}/cmd_vel_nav", 10)
+            until(lambda: self._cmd_pub.get_subscription_count() == 1, "controller output subscription")
+        msg = TwistStamped()
+        msg.header.stamp = (self.node.sim_time if stamp is None else Time.from_float(stamp)).to_msg()
+        self._cmd_pub.publish(msg)
+
+    def clock(self, seconds: float) -> None:
+        """Publish /clock at `seconds` until the handler node holds it."""
+        from arena_rclpy_mixins.Time import Time
+        from rclpy.qos import qos_profile_sensor_data
+        from rosgraph_msgs.msg import Clock
+
+        if self._clock_pub is None:
+            self._clock_pub = self.peer.create_publisher(Clock, "/clock", qos_profile_sensor_data)
+        target = Time.from_float(seconds)
+        until(lambda: self._clock_pub.publish(target.to_rosgraph_msg()) or self.node.sim_time == target, f"sim time {seconds}")
+
+    def heartbeats(self) -> list[float]:
+        """Collect the stamps of the nav beat heartbeats in seconds."""
+        from arena_runtime_msgs.msg import LockstepHeartbeat
+
+        stamps: list[float] = []
+        sub = self.peer.create_subscription(LockstepHeartbeat, f"{self.namespace}/lockstep/nav", lambda msg: stamps.append(msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9), 100)
+        until(lambda: sub.get_publisher_count() == 1, "nav beat publisher")
+        return stamps
 
     def behavior(self, action_type: Any, name: str) -> BehaviorServer:
         server = BehaviorServer(self.peer, action_type, f"{self.namespace}/{name}")
@@ -175,6 +219,13 @@ class GotoRig:
         from rclpy.action import ActionClient, ActionServer
         from tf2_ros import Buffer
 
+        from arena_robots.bringup.mobile.nav2 import Nav2Bringup
+        from arena_robots.bringup.mobile.external import ExternalBringup
+        from arena_robots.bringup.mobile.none import NoneBringup
+        from arena_robots.task_kinds import TaskKind
+
+        bringup_cls = next(cls for cls in (Nav2Bringup, NoneBringup, ExternalBringup) if cls.task_handlers[TaskKind.GOTO_POSE]() is handler_cls)
+        self.bringup = self._bringup(bringup_cls)
         handler = handler_cls(self.bringup, tf_buffer=tf_buffer if tf_buffer is not None else Buffer(), node=self.node)
 
         async def execute(goal_handle: Any) -> Any:
@@ -296,19 +347,3 @@ def temp_robot_dir(tmp_path: Path, request: pytest.FixtureRequest):
         return robot_dir
 
     return _factory
-
-
-@pytest.fixture()
-def stub_node():
-    """Minimal Node-like SimpleNamespace for tests that only read one or two attrs."""
-    node = SimpleNamespace()
-    node.get_logger = lambda: SimpleNamespace(
-        info=lambda msg: None,
-        warn=lambda msg: None,
-        error=lambda msg: None,
-        debug=lambda msg: None,
-    )
-    node.create_publisher = MagicMock()
-    node.create_timer = MagicMock()
-    node.destroy_timer = MagicMock()
-    return node

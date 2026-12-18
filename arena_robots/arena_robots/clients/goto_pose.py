@@ -47,11 +47,15 @@ class GotoPoseClient(Client):
         self._reason = None
         self._feedback = None
         self._result_future = None
-        if not await self._action.ensure(timeout_sec=self.SERVER_WAIT_S):
-            raise RuntimeError(f"action server {self.action_endpoint()!r} not ready after {self.SERVER_WAIT_S:.0f}s")
-        handle = await self._action.send_goal_timeout(goal, timeout_sec=self.SEND_TIMEOUT_S, feedback_callback=self._on_feedback)
-        if handle is None:
-            raise RuntimeError(f"send_goal to {self.action_endpoint()!r} got no response in {self.SEND_TIMEOUT_S:.0f}s")
+        try:
+            if not await self._action.ensure(timeout_sec=self.SERVER_WAIT_S):
+                raise RuntimeError(f"action server {self.action_endpoint()!r} not ready after {self.SERVER_WAIT_S:.0f}s")
+            handle = await self._action.send_goal_timeout(goal, timeout_sec=self.SEND_TIMEOUT_S, feedback_callback=self._on_feedback)
+            if handle is None:
+                raise RuntimeError(f"send_goal to {self.action_endpoint()!r} got no response in {self.SEND_TIMEOUT_S:.0f}s")
+        except BaseException:
+            self._done = True
+            raise
         self._goal_handle = handle
         self._result_future = self._goal_handle.get_result_async()
         self._result_future.add_done_callback(self._on_result)
@@ -75,6 +79,9 @@ class GotoPoseClient(Client):
 
     def is_done(self) -> bool | None:
         return self._done
+
+    def destroy(self) -> None:
+        self._action.client.destroy()
 
     def cancel(self) -> Future | None:
         return None if self._goal_handle is None else self._goal_handle.cancel_goal_async()

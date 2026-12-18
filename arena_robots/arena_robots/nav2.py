@@ -7,9 +7,15 @@ import typing
 from pathlib import Path
 
 import launch
+import launch.logging
 import launch.utilities
 import yaml
-from arena_bringup.substitutions import YAMLFileSubstitution
+from arena_bringup.future import PythonExpression
+from arena_bringup.substitutions import YAMLDropSubstitution, YAMLFileSubstitution, YAMLMergeSubstitution, YAMLReplaceSubstitution, YAMLRetrieveSubstitution, YAMLSelectSubstitution
+from launch.substitutions import PathJoinSubstitution
+from launch_ros.descriptions import ParameterFile
+from launch_ros.substitutions import FindPackageShare
+from nav2_common.launch import RewrittenYaml
 
 from arena_robots.caps import MobileSpec, stringify_float_matrix
 from arena_robots.Sensor import SensorSpec, SensorType
@@ -22,6 +28,23 @@ _TYPE_TO_NAV2: dict[str, str] = {
 
 # Fallback raytrace/obstacle range when the mobile cap carries no laser block
 _DEFAULT_LIDAR_RANGE = 10.0
+
+CLEARANCE_MARGIN = 0.25  # m
+FALLBACK_LINEAR_VEL = 0.5  # m/s
+FALLBACK_ANGULAR_VEL = 1.5  # rad/s
+MPPI_TIME_STEPS = 56
+MPPI_MIN_PRUNE_DISTANCE = 1.7  # m
+MPPI_VX_STD = 0.2  # m/s
+COSTMAP_EDGE_MARGIN = 0.5  # m
+DWB_SIM_TIME = 1.2  # s
+DWB_FORWARD_POINT_DISTANCE = 0.1  # m
+DWB_MIN_FORWARD_PRUNE_DISTANCE = 2.0  # m
+SHIM_PLAN_AGE = 1.0  # s
+SHIM_MIN_SAMPLING_DISTANCE = 0.5  # m
+PURSUIT_MIN_LOOKAHEAD = 0.6  # m
+PURSUIT_LOOKAHEAD_TIME = 1.2  # s
+PURSUIT_MIN_SLOWDOWN_RADIUS = 0.9  # m
+PURSUIT_SLOWDOWN_RADIUS_TIME = 1.8  # s
 
 _CLEARING_SUFFIX = "_clearing"
 _VOLUMETRIC_MAX_OBSTACLE_HEIGHT = 0.8
@@ -259,7 +282,13 @@ class SensorsDerivedYAML(YAMLFileSubstitution):
         frame_prefix = launch.utilities.perform_substitutions(context, self._frame_prefix)
         local = mobile.raw.get('nav2', {}).get('local_observation', {}) or {}
         local_heights = {key: float(local[key]) for key in ('min_obstacle_height', 'max_obstacle_height') if key in local}
-        local_sources = compile_sensors_to_stvl(volumetric, geometry, default_range=max_range, frame_prefix=frame_prefix, **local_heights)
+        l_include = local.get('include')
+        included = None if l_include is None else set(l_include)
+        unknown = set() if included is None else included - {s.name for s in volumetric}
+        if unknown:
+            raise ValueError(f"{mobile_str}: nav2.local_observation.include names no volumetric sensor: {sorted(unknown)}, volumetric sensors: {sorted(s.name for s in volumetric)}")
+        local_volumetric = volumetric if included is None else [s for s in volumetric if s.name in included]
+        local_sources = compile_sensors_to_stvl(local_volumetric, geometry, default_range=max_range, frame_prefix=frame_prefix, **local_heights)
 
         overrides = mobile.raw.get('nav2', {}).get('global_observation', {}) or {}
         g_raytrace = float(overrides.get('raytrace_max_range', min(max_range, self._GLOBAL_DEFAULT_RAYTRACE)))
@@ -329,10 +358,55 @@ def motion_model(mobile: MobileSpec) -> str:
     return 'Ackermann' if mobile.min_turning_radius > 0.0 else 'DiffDrive'
 
 
+def _top_speed(mobile: MobileSpec) -> float:
+    vel = mobile.velocity_limits
+    if vel is None:
+        return 0.0
+    return max(abs(bound) for axis in (vel.linear, vel.lateral) if axis is not None for bound in (axis.min, axis.max))
+
+
+def dwb_speed_params(mobile: MobileSpec) -> dict[str, typing.Any]:
+    """Path length DWB scores against, long enough for a rollout at the base's top speed."""
+    return {'dwb_forward_prune_distance': max(DWB_MIN_FORWARD_PRUNE_DISTANCE, _top_speed(mobile) * DWB_SIM_TIME + DWB_FORWARD_POINT_DISTANCE)}
+
+
+def shim_speed_params(mobile: MobileSpec) -> dict[str, typing.Any]:
+    """Distance from the plan start to the heading point of the rotation shim, ahead of a base that drives on at top speed while the plan arrives."""
+    return {'shim_sampling_distance': max(SHIM_MIN_SAMPLING_DISTANCE, _top_speed(mobile) * SHIM_PLAN_AGE)}
+
+
+def pursuit_speed_params(mobile: MobileSpec) -> dict[str, typing.Any]:
+    """Lookahead of pure pursuit and the curve radius below which it slows down, both growing with the speed of the base."""
+    speed = _top_speed(mobile)
+    return {
+        'pursuit_min_lookahead': PURSUIT_MIN_LOOKAHEAD,
+        'pursuit_max_lookahead': max(PURSUIT_MIN_LOOKAHEAD, speed * PURSUIT_LOOKAHEAD_TIME),
+        'pursuit_lookahead_time': PURSUIT_LOOKAHEAD_TIME,
+        'pursuit_slowdown_radius': max(PURSUIT_MIN_SLOWDOWN_RADIUS, speed * PURSUIT_SLOWDOWN_RADIUS_TIME),
+    }
+
+
+def mppi_speed_params(mobile: MobileSpec, nav2_params: dict[str, typing.Any]) -> dict[str, typing.Any]:
+    """MPPI horizon, path length and speed sampling that reach the base's top speed inside the local costmap, empty for a base without one."""
+    speed = _top_speed(mobile)
+    if speed <= 0.0:
+        return {}
+    period = 1.0 / float(nav2_params['controller_server']['ros__parameters']['controller_frequency'])
+    costmap = nav2_params['local_costmap']['local_costmap']['ros__parameters']
+    reach = min(float(costmap['width']), float(costmap['height'])) / 2.0 - COSTMAP_EDGE_MARGIN
+    steps = max(1, min(MPPI_TIME_STEPS, math.floor(reach / (speed * period) + 1e-9)))
+    return {
+        'mppi_time_steps': steps,
+        'mppi_prune_distance': max(MPPI_MIN_PRUNE_DISTANCE, speed * steps * period),
+        'mppi_v_std': MPPI_VX_STD * math.sqrt(max(1.0, speed)),
+    }
+
+
 class Nav2KinematicsDerivedYAML(YAMLFileSubstitution):
     """Emit controller-agnostic velocity/acceleration keys from the top-level
     ``velocity_limits``/``acceleration_limits`` in the mobile section of caps.yaml, the
-    ``motion_model`` of the base and the ``turning_radius`` of a car-like one.
+    ``motion_model`` of the base, the ``turning_radius`` of a car-like one, the keys of `dwb_speed_params`,
+    `shim_speed_params` and `pursuit_speed_params` and, given the nav2 params, those of `mppi_speed_params`.
 
     These are the planner envelope (what nav2 may sample), not the hardware
     envelope (motor firmware / ``diff_drive_controller`` clip downstream).
@@ -343,9 +417,10 @@ class Nav2KinematicsDerivedYAML(YAMLFileSubstitution):
     and hardcode the literal instead.
     """
 
-    def __init__(self, mobile_path: launch.SomeSubstitutionsType):
+    def __init__(self, mobile_path: launch.SomeSubstitutionsType, nav2_params: launch.SomeSubstitutionsType | None = None):
         super().__init__(path=[], default={}, substitute=False)
         self._path = launch.utilities.normalize_to_list_of_substitutions(mobile_path)
+        self._nav2_params = None if nav2_params is None else launch.utilities.normalize_to_list_of_substitutions(nav2_params)
 
     def perform(self, context: launch.LaunchContext) -> str:
         path_str = launch.utilities.perform_substitutions(context, self._path)
@@ -354,8 +429,14 @@ class Nav2KinematicsDerivedYAML(YAMLFileSubstitution):
         out: dict[str, typing.Any] = {'motion_model': motion_model(mobile)}
         if mobile.min_turning_radius > 0.0:
             out['turning_radius'] = mobile.min_turning_radius
+        out.update(dwb_speed_params(mobile))
+        out.update(shim_speed_params(mobile))
+        out.update(pursuit_speed_params(mobile))
         vel = mobile.velocity_limits
-        if vel is not None:
+        if vel is None:
+            launch.logging.get_logger('nav2').warning(f"{path_str} has no velocity_limits, the controllers plan at {FALLBACK_LINEAR_VEL} m/s")
+            out.update(min_linear_vel=-FALLBACK_LINEAR_VEL, max_linear_vel=FALLBACK_LINEAR_VEL, min_angular_vel=-FALLBACK_ANGULAR_VEL, max_angular_vel=FALLBACK_ANGULAR_VEL)
+        else:
             out['min_linear_vel'] = vel.linear.min
             out['max_linear_vel'] = vel.linear.max
             out['min_angular_vel'] = vel.angular.min
@@ -363,6 +444,10 @@ class Nav2KinematicsDerivedYAML(YAMLFileSubstitution):
             if vel.lateral is not None:
                 out['min_lateral_vel'] = vel.lateral.min
                 out['max_lateral_vel'] = vel.lateral.max
+
+        if self._nav2_params is not None:
+            with open(launch.utilities.perform_substitutions(context, self._nav2_params)) as f:
+                out.update(mppi_speed_params(mobile, yaml.safe_load(f)))
 
         acc = mobile.acceleration_limits
         if acc is not None:
@@ -381,15 +466,62 @@ class Nav2KinematicsDerivedYAML(YAMLFileSubstitution):
         return tmp.name
 
 
+def _footprint_box(mobile: MobileSpec, margin: float) -> dict[str, typing.Any] | None:
+    footprint = mobile.footprint
+    if footprint:
+        xs = [x for x, _ in footprint]
+        ys = [y for _, y in footprint]
+        x0, x1, y0, y1 = min(xs) - margin, max(xs) + margin, min(ys) - margin, max(ys) + margin
+        return {'type': 'polygon', 'points': stringify_float_matrix([[x1, y1], [x1, y0], [x0, y0], [x0, y1]])}
+    if mobile.radius is not None:
+        return {'type': 'circle', 'radius': mobile.radius + margin}
+    return None
+
+
+def clearance_latency(sensors: list[dict[str, typing.Any]], nav2_params: dict[str, typing.Any]) -> float:
+    """One scan period of the primary lidar plus one controller period, in seconds."""
+    period = 1.0 / float(nav2_params['controller_server']['ros__parameters']['controller_frequency'])
+    for kind in (SensorType.LASERSCAN.value, SensorType.POINTCLOUD.value):
+        rates = [float(d['geometry'].get('update_rate', 0.0)) for d in sensors if d['type'] == kind and d.get('geometry')]
+        rates = [rate for rate in rates if rate > 0.0]
+        if rates:
+            return period + 1.0 / rates[0]
+    return period
+
+
+def clearance_zone(mobile: MobileSpec, latency: float) -> tuple[dict[str, typing.Any], float] | None:
+    """Footprint grown by CLEARANCE_MARGIN plus the braking distance down to the speed that stops within CLEARANCE_MARGIN after `latency`, and that speed, braking at `acceleration_limits` or else the base `limits`."""
+    vel = mobile.velocity_limits
+    acc = mobile.acceleration_limits
+    limits = mobile.limits
+    a = acc.linear if acc is not None else (math.inf if limits is None else limits.acceleration.get('linear', math.inf))
+    if vel is None or not 0.0 < a < math.inf:
+        return None
+    cap = a * (math.sqrt(latency**2 + 2.0 * CLEARANCE_MARGIN / a) - latency)
+    if cap >= vel.linear.max:
+        return None
+    shape = _footprint_box(mobile, CLEARANCE_MARGIN + (vel.linear.max**2 - cap**2) / (2.0 * a))
+    if shape is None:
+        return None
+    return shape, cap
+
+
 class Nav2CollisionDerivedYAML(YAMLFileSubstitution):
     """Compile top-level `footprint` and `polygons_dict` from the mobile section of caps.yaml
     into the stringified form nav2's collision_monitor expects, overriding any
     raw float lists emitted by the preceding YAMLFileSubstitution(mobile_path),
-    and emit the costmaps' `inflation_radius`."""
+    and emit the costmaps' `inflation_radius` and, given the sensors and nav2 params, the clearance zone."""
 
-    def __init__(self, mobile_path: launch.SomeSubstitutionsType):
+    def __init__(
+        self,
+        mobile_path: launch.SomeSubstitutionsType,
+        sensors_json: launch.SomeSubstitutionsType | None = None,
+        nav2_params: launch.SomeSubstitutionsType | None = None,
+    ):
         super().__init__(path=[], default={}, substitute=False)
         self._path = launch.utilities.normalize_to_list_of_substitutions(mobile_path)
+        self._sensors_json = None if sensors_json is None else launch.utilities.normalize_to_list_of_substitutions(sensors_json)
+        self._nav2_params = None if nav2_params is None else launch.utilities.normalize_to_list_of_substitutions(nav2_params)
 
     def perform(self, context: launch.LaunchContext) -> str:
         path_str = launch.utilities.perform_substitutions(context, self._path)
@@ -432,7 +564,110 @@ class Nav2CollisionDerivedYAML(YAMLFileSubstitution):
                 compiled[name] = polygon_entry
             out['polygons_dict'] = compiled
 
+        vel = mobile.velocity_limits
+        if self._sensors_json is not None and self._nav2_params is not None and vel is not None:
+            sensors = json.loads(launch.utilities.perform_substitutions(context, self._sensors_json))
+            with open(launch.utilities.perform_substitutions(context, self._nav2_params)) as f:
+                nav2_params = yaml.safe_load(f)
+            zone = clearance_zone(mobile, clearance_latency(sensors, nav2_params))
+            if zone is not None:
+                shape, cap = zone
+                out['clearance_zone'], out['clearance_speed_percentage'] = shape, 100.0 * cap / vel.linear.max
+                limit = {
+                    **shape,
+                    'action_type': 'limit',
+                    'linear_limit': cap,
+                    'angular_limit': vel.angular.max,
+                    'min_points': 3,
+                    'visualize': True,
+                    'polygon_pub_topic': 'polygon_limit',
+                    'enabled': True,
+                }
+                out['polygons'] = [*out.get('polygons', ['StopPolygon']), 'ClearanceLimit']
+                out['polygons_dict'] = {**out.get('polygons_dict', {}), 'ClearanceLimit': limit}
+
         tmp = tempfile.NamedTemporaryFile(mode='w', delete=False, suffix='.yaml')
         yaml.dump(out if out else {}, tmp)
         tmp.close()
         return tmp.name
+
+
+def nav2_cfg(*parts: str | launch.Substitution) -> PathJoinSubstitution:
+    """A path under `config/nav2`."""
+    return PathJoinSubstitution([FindPackageShare('arena_robots'), 'config', 'nav2', *parts])
+
+
+def _overlaid_nav2_yaml(params_overlay: str | launch.Substitution) -> YAMLMergeSubstitution:
+    return YAMLMergeSubstitution(
+        YAMLFileSubstitution(nav2_cfg('nav2.yaml')),
+        YAMLDropSubstitution(YAMLFileSubstitution(params_overlay, default={}), 'substitutions'),
+    )
+
+
+def nav2_substitutions(
+    *,
+    namespace: str | launch.Substitution,
+    frame: str | launch.Substitution,
+    base_frame: str | launch.Substitution,
+    arena_env_node: str | launch.Substitution,
+    env_namespace: str | launch.Substitution,
+    global_planner: str | launch.Substitution,
+    local_planner: str | launch.Substitution,
+    inter_planner: str | launch.Substitution,
+    mapping: str | launch.Substitution,
+    scan_topic: str | launch.Substitution,
+    mobile_caps: str | launch.Substitution,
+    sensors_json: str | launch.Substitution,
+    params_overlay: str | launch.Substitution,
+) -> YAMLMergeSubstitution:
+    """The values of the `${...}` placeholders in the nav2 parameter files."""
+    nav2_params = _overlaid_nav2_yaml(params_overlay)
+    interplanner_cfg = nav2_cfg('interplanners', inter_planner, 'interplanner_config.yaml')
+    interplanner_yaml = YAMLFileSubstitution(interplanner_cfg)
+
+    def retrieve(key: str) -> YAMLRetrieveSubstitution:
+        return YAMLRetrieveSubstitution(interplanner_yaml, key)
+
+    return YAMLMergeSubstitution(
+        YAMLFileSubstitution(nav2_cfg('defaults', 'model_params.yaml')),
+        YAMLFileSubstitution(mobile_caps),
+        Nav2SubBlockYAML(mobile_caps),
+        Nav2CollisionDerivedYAML(mobile_caps, sensors_json, nav2_params),
+        Nav2KinematicsDerivedYAML(mobile_caps, nav2_params),
+        SensorsDerivedYAML(mobile_caps, sensors_json, frame),
+        YAMLFileSubstitution(nav2_cfg('defaults', 'controller_config.yaml')),
+        YAMLFileSubstitution(nav2_cfg('controllers', local_planner, 'controller_config.yaml')),
+        YAMLFileSubstitution(nav2_cfg('defaults', 'planner_config.yaml')),
+        YAMLFileSubstitution(nav2_cfg('planners', global_planner, 'planner_config.yaml')),
+        YAMLFileSubstitution(nav2_cfg('defaults', 'interplanner_config.yaml')),
+        YAMLFileSubstitution(interplanner_cfg),
+        YAMLSelectSubstitution(YAMLFileSubstitution(params_overlay, default={}), 'substitutions'),
+        YAMLFileSubstitution.from_dict(
+            {
+                'frame': frame,
+                'base_frame': base_frame,
+                'arena_env_node': arena_env_node,
+                'env_namespace': env_namespace,
+                'namespace': namespace,
+                'map_topic': PythonExpression(['"', namespace, '/map" if "', mapping, '" == "slam" else "', arena_env_node, '/map"']),
+                'scan_topic': scan_topic,
+                'default_nav_to_pose_bt_xml': retrieve('bt_navigator/ros__parameters/default_nav_to_pose_bt_xml'),
+                'default_nav_through_poses_bt_xml': retrieve('bt_navigator/ros__parameters/default_nav_through_poses_bt_xml'),
+                'plugin_lib_names': retrieve('bt_navigator/ros__parameters/plugin_lib_names'),
+            },
+            substitute=True,
+        ),
+    )
+
+
+def nav2_parameter_file(substitutions: launch.Substitution, *, namespace: str | launch.Substitution, use_sim_time: str | launch.Substitution, params_overlay: str | launch.Substitution) -> ParameterFile:
+    """`nav2.yaml` with its overlay and placeholders filled in, rooted at the robot's namespace."""
+    return ParameterFile(
+        RewrittenYaml(
+            source_file=YAMLReplaceSubstitution(obj=YAMLFileSubstitution(_overlaid_nav2_yaml(params_overlay)), substitutions=YAMLFileSubstitution(substitutions)),
+            root_key=namespace,
+            param_rewrites={'use_sim_time': use_sim_time},
+            convert_types=True,
+        ),
+        allow_substs=True,
+    )
